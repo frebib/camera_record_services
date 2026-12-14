@@ -5,18 +5,16 @@ Converted from pyscript script fork-v1-rev11. Provides two services
 callable from automations:
 
   camera_record_services.camera_start_recording
-    entity_id:       camera.my_camera          # required
-    filename:        /media/clip.mp4           # required — plain string, template on the HA side
-    duration:        30                        # optional, seconds, default 30
-    lookback:        0                         # optional, seconds, default 0
-    stop_state_id:   binary_sensor.motion      # optional — entity to watch for early stop
-    stop_state_value: "off"                    # optional — value that triggers early stop
-                                               # stop_state_id and stop_state_value must be
-                                               # provided together or not at all
-
+    entity_id:        camera.my_camera        # required
+    filename:         /media/clip.mp4         # required — plain string, template on the HA side
+    duration:         30                      # optional, seconds, default 30
+    lookback:         0                       # optional, seconds, default 0
+    stop_trigger:     [ ...triggers... ]      # optional — one or more standard HA triggers
+                                              # (state, numeric_state, template, ...). The
+                                              # recording stops as soon as ANY of them fires.
+                                              # Use `for:` on a state trigger for "at least".
   camera_record_services.camera_stop_recording
-    entity_id: camera.my_camera       # required
-
+    entity_id:        camera.my_camera        # required
 Both services are best-effort. camera_stop_recording will silently no-op if
 no recording is in progress or if the stream does not exist yet.
 
@@ -35,9 +33,13 @@ import logging
 import os
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.trigger import (
+    async_initialize_triggers,
+    async_validate_trigger_config,
+)
 from homeassistant.helpers.typing import ConfigType
 
 _LOGGER = logging.getLogger(__name__)
@@ -46,7 +48,7 @@ from .const import DOMAIN
 
 # The string value of stream.const.RECORDER_PROVIDER.
 # We import it at runtime so that if the constant is ever renamed we get a
-# clean ImportError rather than a silent wrong-key miss.  The fallback keeps
+# clean ImportError rather than a silent wrong-key miss. The fallback keeps
 # things working on older HA versions that already had the string as "recorder".
 try:
     from homeassistant.components.stream.const import RECORDER_PROVIDER as _RECORDER_PROVIDER
@@ -110,6 +112,7 @@ async def _check_recording_file(filename):
                 err,
             )
             return False
+
         if os.path.isfile(filename):
             size = os.path.getsize(filename)
             if size > _MIN_RECORDING_SIZE:
@@ -133,22 +136,51 @@ async def _check_recording_file(filename):
     return False
 
 
-async def camera_start_recording(hass, entity_id=None, filename=None, duration=30, lookback=0, stop_state_id=None, stop_state_value=None, extend_running_task=True):
+def _normalize_stop_triggers(stop_trigger):
+    """Return `stop_trigger` as a list of trigger config dicts, or None if unset.
+
+    The trigger selector yields a list; a single trigger dict is accepted too
+    (e.g. when the service is called from YAML). Raises ValueError for
+    malformed input.
+    """
+    if not stop_trigger:
+        return None
+
+    if isinstance(stop_trigger, dict):
+        return [dict(stop_trigger)]
+
+    if isinstance(stop_trigger, (list, tuple)):
+        configs = []
+        for item in stop_trigger:
+            if not isinstance(item, dict):
+                raise ValueError("'stop_trigger' entries must be trigger objects")
+            configs.append(dict(item))
+        return configs or None
+
+    raise ValueError("'stop_trigger' must be a trigger or a list of triggers")
+
+
+async def camera_start_recording(hass, entity_id=None, filename=None, duration=30, lookback=0, stop_trigger=None, extend_running_task=True):
     """Start recording a camera stream to a file.
 
     Replicates camera.record but registers under camera_record_services so it
     can be extended alongside camera_stop_recording without touching HA core.
     """
-    _LOGGER.info("camera_start_recording: called with entity_id='%s' filename='%s' duration=%s lookback=%s stop_state_id='%s' stop_state_value='%s' extend_running_task=%s", entity_id, filename, duration, lookback, stop_state_id, stop_state_value, extend_running_task)
+    _LOGGER.info("camera_start_recording: called with entity_id='%s' filename='%s' duration=%s lookback=%s stop_trigger=%s extend_running_task=%s", entity_id, filename, duration, lookback, stop_trigger, extend_running_task)
+
     if entity_id is None or filename is None:
         _LOGGER.error("camera_start_recording: 'entity_id' and 'filename' are both required")
         return
 
-    if (stop_state_id is None) != (stop_state_value is None):
-        _LOGGER.error(
-            "camera_start_recording: 'stop_state_id' and 'stop_state_value' must both be "
-            "provided together or not at all"
-        )
+    try:
+        stop_trigger_configs = _normalize_stop_triggers(stop_trigger)
+        if stop_trigger_configs:
+            stop_trigger_configs = cv.TRIGGER_SCHEMA(stop_trigger_configs)
+            stop_trigger_configs = await async_validate_trigger_config(
+                hass, stop_trigger_configs
+            )
+    except Exception as err:  # ValueError, schema errors, unknown trigger platform...
+        _LOGGER.error("camera_start_recording: invalid stop condition: %r", err)
         return
 
     camera = _get_camera(hass, entity_id)
@@ -177,8 +209,8 @@ async def camera_start_recording(hass, entity_id=None, filename=None, duration=3
                 recorder_output.idle_timer.awake()
                 _LOGGER.info(
                     "camera_start_recording: '%s' is already recording to '%s' - this task has been extended. "
-                    "New request ignored: filename='%s' duration=%s lookback=%s stop_state_id='%s' stop_state_value='%s'",
-                    entity_id, recorder_output.video_path, filename, duration, lookback, stop_state_id, stop_state_value,
+                    "New request ignored: filename='%s' duration=%s lookback=%s stop_trigger=%s",
+                    entity_id, recorder_output.video_path, filename, duration, lookback, stop_trigger,
                 )
             except Exception as err:
                 # --- ERROR DIAGNOSIS ---
@@ -193,6 +225,7 @@ async def camera_start_recording(hass, entity_id=None, filename=None, duration=3
                 method_exists = callable(
                     getattr(getattr(recorder_output, 'idle_timer', None), 'awake', None)
                 )
+
                 if not timer_exists or not method_exists:
                     # The internal API has changed/removed.
                     # We include the diagnostic details in the error message.
@@ -220,51 +253,70 @@ async def camera_start_recording(hass, entity_id=None, filename=None, duration=3
             duration,
             lookback,
         )
-        if stop_state_id is not None:
-            # Run recording as a background task so we can race it against
-            # the stop-state condition.
-            record_task = asyncio.create_task(
-                stream.async_record(
-                    video_path=str(filename),
-                    duration=int(duration),
-                    lookback=int(lookback),
+
+        if stop_trigger_configs:
+            stop_event = asyncio.Event()
+
+            async def _stop_trigger_fired(run_variables, context=None):
+                trigger_info = (run_variables or {}).get("trigger", {})
+                _LOGGER.info(
+                    "camera_start_recording: stop trigger fired for '%s' (%s)",
+                    entity_id,
+                    trigger_info.get("description", "no description"),
                 )
+                stop_event.set()
+
+            # Home Assistant's trigger machinery does the heavy lifting here,
+            # including `for:` timers (which are cancelled if the condition
+            # stops holding) and all trigger platforms.
+            detach_triggers = await async_initialize_triggers(
+                hass,
+                stop_trigger_configs,
+                _stop_trigger_fired,
+                DOMAIN,
+                f"{DOMAIN} stop trigger ({entity_id})",
+                _LOGGER.log,
             )
-            # Use async_track_state_change_event and an asyncio.Event to watch
-            # for the stop-state condition.
-            async def _stop_state_watcher():
-                event = asyncio.Event()
+            if detach_triggers is None:
+                _LOGGER.error(
+                    "camera_start_recording: could not set up stop trigger for '%s' — "
+                    "recording not started",
+                    entity_id,
+                )
+                return
 
-                @callback
-                def _state_changed(event_obj):
-                    new_state = event_obj.data.get("new_state")
-                    if new_state and new_state.state == str(stop_state_value):
-                        event.set()
+            try:
+                # Run recording as a background task so we can race it against
+                # the stop trigger.
+                record_task = asyncio.create_task(
+                    stream.async_record(
+                        video_path=str(filename),
+                        duration=int(duration),
+                        lookback=int(lookback),
+                    )
+                )
+                stop_task = asyncio.create_task(stop_event.wait())
 
-                unsub = async_track_state_change_event(hass, [stop_state_id], _state_changed)
-                try:
-                    await event.wait()
-                finally:
-                    unsub()
+                # Wait for whichever completes first.
+                done, _ = await asyncio.wait(
+                    [record_task, stop_task],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
 
-            watcher_task = asyncio.create_task(_stop_state_watcher())
-            # Wait for whichever completes first.
-            done, _ = await asyncio.wait(
-                [record_task, watcher_task],
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if record_task not in done:
-                # Stop-state fired before duration expired — stop the recording.
-                _LOGGER.info("camera_start_recording: stop-state fired — cancelling watcher and stopping recording")
-                watcher_task.cancel()
-                recorder_output = stream.outputs().get(_RECORDER_PROVIDER)
-                if recorder_output is not None:
-                    await stream.remove_provider(recorder_output)
-                # Wait for record_task to finish cleanly after the stop signal.
-                await record_task
-            else:
-                # Duration expired naturally — cancel the watcher.
-                watcher_task.cancel()
+                if record_task not in done:
+                    # Stop trigger fired before duration expired — stop the recording.
+                    _LOGGER.info("camera_start_recording: stop trigger fired — stopping recording")
+                    recorder_output = stream.outputs().get(_RECORDER_PROVIDER)
+                    if recorder_output is not None:
+                        await stream.remove_provider(recorder_output)
+                    # Wait for record_task to finish cleanly after the stop signal.
+                    await record_task
+                else:
+                    # Duration expired naturally — cancel the waiter.
+                    stop_task.cancel()
+            finally:
+                # Always detach: also cancels any pending `for:` timer.
+                detach_triggers()
         else:
             # No stop condition — await directly.
             await stream.async_record(
@@ -272,6 +324,7 @@ async def camera_start_recording(hass, entity_id=None, filename=None, duration=3
                 duration=int(duration),
                 lookback=int(lookback),
             )
+
         await _check_recording_file(str(filename))
         _LOGGER.info(
             "camera_start_recording: recording completed for '%s' → %s",
@@ -297,6 +350,7 @@ async def camera_stop_recording(hass, entity_id=None):
     - There is no guarantee that anything was recorded.
     """
     _LOGGER.info("camera_stop_recording: called with entity_id='%s'", entity_id)
+
     if entity_id is None:
         _LOGGER.error("camera_stop_recording: 'entity_id' is required")
         return
@@ -357,8 +411,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             filename=call.data.get("filename"),
             duration=call.data.get("duration", 30),
             lookback=call.data.get("lookback", 0),
-            stop_state_id=call.data.get("stop_state_id"),
-            stop_state_value=call.data.get("stop_state_value"),
+            stop_trigger=call.data.get("stop_trigger"),
             extend_running_task=call.data.get("extend_running_task", True),
         )
 
